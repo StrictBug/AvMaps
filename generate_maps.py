@@ -17,10 +17,12 @@ from datetime import datetime, timedelta, timezone
 import os
 import shutil
 import tempfile
+import threading
 import time
 import requests
 import re
 from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import unquote
 from scipy.spatial import cKDTree
 import pandas as pd
 
@@ -556,9 +558,9 @@ POLICY_CACHE = {
     'icon': {'lats': None, 'lons': None, 'hours': {}},
 }
 
-# On-disk cache for downloaded ICON GRIB2 files.  Each entry is the raw
-# decompressed bytes keyed by run_stamp + folder + filename so that repeated
-# runs (e.g. a single-frame re-render) skip the network entirely.
+# On-disk cache for downloaded ICON GRIB2 files. Each entry is raw GRIB2 bytes
+# keyed by run_stamp + param + step (+ level) so repeated field-set fetches
+# within a publish reuse local copies.
 ICON_CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.icon_cache')
 
 TAF_LOCATION_ROWS_CACHE = None
@@ -2577,50 +2579,126 @@ def get_gfs_data(forecast_hour=6, latest_dataset=None, init_time=None, include_t
         safe_remove_file(temp_grib_path)
 
 
-def get_latest_icon_run(target_time=None):
-    base_url = 'https://opendata.dwd.de/weather/nwp/icon/grib'
+ICON_OPENDATA_BASE = 'https://opendata.dwd.de/weather/nwp/v1/m/icon'
+ICON_DOWNLOAD_WORKERS = 4
+_ICON_DOWNLOAD_LOG_LOCK = threading.Lock()
+
+
+def normalize_icon_run_stamp(stamp):
+    """Accept YYYYMMDDHH or YYYYMMDD_HH and return YYYYMMDDHH."""
+    text = str(stamp).strip().replace('_', '')
+    if not re.fullmatch(r'\d{10}', text):
+        raise ValueError(f'Invalid ICON run stamp: {stamp!r}')
+    return text
+
+
+def icon_run_path_token(run_stamp):
+    """DWD v1 run directory token, e.g. 2026120300 -> 2026-12-03T00%3A00."""
+    stamp = normalize_icon_run_stamp(run_stamp)
+    return f'{stamp[0:4]}-{stamp[4:6]}-{stamp[6:8]}T{stamp[8:10]}%3A00'
+
+
+def icon_step_filename(forecast_hour):
+    return f'PT{int(forecast_hour):03d}H00M.grib2'
+
+
+def build_icon_opendata_url(
+    icon_run,
+    param,
+    *,
+    forecast_hour=0,
+    level_type=None,
+    level=None,
+):
+    """Build a DWD v1 Open Data URL for one ICON GRIB2 field.
+
+    Single-level: /p/{PARAM}/r/{run}/s/PT{hhh}H00M.grib2
+    Pressure (Pa): /p/{PARAM}/lvt1/100/lv1/{pa}/r/{run}/s/...
+    Model level:   /p/{PARAM}/lvt1/150/lv1/{level}/r/{run}/s/...
+    """
+    base_url = icon_run.get('base_url', ICON_OPENDATA_BASE)
+    run_token = icon_run.get('run_path_token') or icon_run_path_token(icon_run['run_stamp'])
+    step_name = icon_step_filename(forecast_hour)
+    param_name = str(param).upper()
+
+    if level_type is None:
+        return f'{base_url}/p/{param_name}/r/{run_token}/s/{step_name}'
+
+    level_type_code = int(level_type)
+    if level_type_code == 100:
+        level_value = int(level) * 100 if int(level) < 2000 else int(level)
+    else:
+        level_value = int(level)
+    return (
+        f'{base_url}/p/{param_name}/lvt1/{level_type_code}/lv1/{level_value}'
+        f'/r/{run_token}/s/{step_name}'
+    )
+
+
+def _icon_cache_key(icon_run, param, forecast_hour, level_type=None, level=None):
+    stamp = icon_run['run_stamp']
+    param_name = str(param).upper()
+    if level_type is None:
+        return f'{stamp}_{param_name}_PT{int(forecast_hour):03d}H00M.grib2'
+    level_type_code = int(level_type)
+    if level_type_code == 100:
+        level_value = int(level) * 100 if int(level) < 2000 else int(level)
+    else:
+        level_value = int(level)
+    return f'{stamp}_{param_name}_lvt{level_type_code}_lv{level_value}_PT{int(forecast_hour):03d}H00M.grib2'
+
+
+def _make_icon_run(init_time):
+    run_stamp = init_time.strftime('%Y%m%d%H')
+    return {
+        'base_url': ICON_OPENDATA_BASE,
+        'cycle': init_time.strftime('%H'),
+        'run_stamp': run_stamp,
+        'run_path_token': icon_run_path_token(run_stamp),
+        'init_time': init_time,
+    }
+
+
+def list_available_icon_runs():
+    listing_url = f'{ICON_OPENDATA_BASE}/p/PMSL/r/'
+    response = requests.get(listing_url, timeout=60)
+    response.raise_for_status()
+
     run_candidates = []
-
-    for cycle in ['00', '06', '12', '18']:
-        listing_url = f'{base_url}/{cycle}/pmsl/'
-        response = requests.get(listing_url, timeout=60)
-        if response.status_code != 200:
+    for match in re.findall(r'href="([^"]+)"', response.text):
+        token = unquote(match.rstrip('/'))
+        if token in ('.', '..', 'r'):
             continue
-
-        files = re.findall(r'href="([^"]+_PMSL\.grib2\.bz2)"', response.text)
-        if not files:
+        try:
+            run_dt = datetime.strptime(token, '%Y-%m-%dT%H:%M').replace(tzinfo=timezone.utc)
+        except ValueError:
             continue
-
-        run_match = re.search(r'_(\d{10})_\d{3}_PMSL\.grib2\.bz2$', files[0])
-        if not run_match:
-            continue
-
-        run_stamp = run_match.group(1)
-        run_dt = datetime.strptime(run_stamp, '%Y%m%d%H').replace(tzinfo=timezone.utc)
-        run_candidates.append((run_dt, cycle, run_stamp))
+        run_candidates.append(_make_icon_run(run_dt))
 
     if not run_candidates:
-        raise RuntimeError('No ICON runs found on DWD open data')
+        raise RuntimeError('No ICON runs found on DWD open data (v1)')
+    return run_candidates
+
+
+def get_icon_run_for_stamp(stamp):
+    run_stamp = normalize_icon_run_stamp(stamp)
+    init_time = datetime.strptime(run_stamp, '%Y%m%d%H').replace(tzinfo=timezone.utc)
+    return _make_icon_run(init_time)
+
+
+def get_latest_icon_run(target_time=None):
+    run_candidates = list_available_icon_runs()
 
     if target_time is not None:
-        matching = [item for item in run_candidates if item[0] == target_time]
+        matching = [item for item in run_candidates if item['init_time'] == target_time]
         if matching:
-            run_dt, cycle, run_stamp = matching[0]
-        else:
-            older_or_equal = [item for item in run_candidates if item[0] <= target_time]
-            if older_or_equal:
-                run_dt, cycle, run_stamp = max(older_or_equal, key=lambda item: item[0])
-            else:
-                run_dt, cycle, run_stamp = min(run_candidates, key=lambda item: item[0])
-    else:
-        run_dt, cycle, run_stamp = max(run_candidates, key=lambda item: item[0])
+            return matching[0]
+        older_or_equal = [item for item in run_candidates if item['init_time'] <= target_time]
+        if older_or_equal:
+            return max(older_or_equal, key=lambda item: item['init_time'])
+        return min(run_candidates, key=lambda item: item['init_time'])
 
-    return {
-        'base_url': base_url,
-        'cycle': cycle,
-        'run_stamp': run_stamp,
-        'init_time': run_dt,
-    }
+    return max(run_candidates, key=lambda item: item['init_time'])
 
 
 def evict_stale_icon_cache(current_run_stamp):
@@ -2642,34 +2720,86 @@ def evict_stale_icon_cache(current_run_stamp):
         print(f'Evicted {removed} stale ICON cache entries ({freed_bytes / 1024 / 1024:.1f} MB freed)')
 
 
-def _download_icon_grib2(icon_run, folder, filename, max_attempts=5):
-    """Download and bz2-decompress one ICON GRIB2 file, using a local cache."""
-    cache_path = os.path.join(ICON_CACHE_DIR, f"{icon_run['run_stamp']}_{folder}_{filename}")
+def _decode_icon_payload(content, url):
+    """Return GRIB2 bytes from a DWD payload (plain GRIB2 or legacy bz2)."""
+    if content.startswith(b'GRIB'):
+        return content
+    if content.startswith(b'BZ'):
+        return bz2.decompress(content)
+    # Some edge responses may still be bz2 without a clean magic read; try decode.
+    try:
+        return bz2.decompress(content)
+    except OSError as exc:
+        raise RuntimeError(f'ICON payload from {url} is neither GRIB2 nor bz2') from exc
+
+
+def _download_icon_grib2(
+    icon_run,
+    param,
+    *,
+    forecast_hour=0,
+    level_type=None,
+    level=None,
+    max_attempts=5,
+):
+    """Download one ICON GRIB2 field from DWD v1 Open Data, using a local cache."""
+    cache_name = _icon_cache_key(icon_run, param, forecast_hour, level_type=level_type, level=level)
+    cache_path = os.path.join(ICON_CACHE_DIR, cache_name)
     if os.path.exists(cache_path):
         with open(cache_path, 'rb') as fh:
             return fh.read()
 
-    url = f"{icon_run['base_url']}/{icon_run['cycle']}/{folder}/{filename}"
+    url = build_icon_opendata_url(
+        icon_run,
+        param,
+        forecast_hour=forecast_hour,
+        level_type=level_type,
+        level=level,
+    )
     last_error = None
     for attempt in range(1, max_attempts + 1):
+        started = time.monotonic()
         try:
             response = requests.get(url, timeout=240)
             response.raise_for_status()
-            raw = bz2.decompress(response.content)
+            raw = _decode_icon_payload(response.content, url)
+            elapsed = time.monotonic() - started
+            nbytes = len(response.content)
+            speed = nbytes / elapsed / 1024.0 if elapsed > 0 else 0.0
+            with _ICON_DOWNLOAD_LOG_LOCK:
+                print(
+                    f'ICON download {param} fh={int(forecast_hour):03d}'
+                    f'{"" if level is None else f" level={level}"}'
+                    f': {nbytes / 1024 / 1024:.2f} MB in {elapsed:.1f}s ({speed:.0f} KB/s)',
+                    flush=True,
+                )
             os.makedirs(ICON_CACHE_DIR, exist_ok=True)
             with open(cache_path, 'wb') as fh:
                 fh.write(raw)
             return raw
-        except (requests.RequestException, OSError, EOFError) as exc:
+        except (requests.RequestException, OSError, EOFError, RuntimeError) as exc:
             last_error = exc
+            elapsed = time.monotonic() - started
+            with _ICON_DOWNLOAD_LOG_LOCK:
+                print(
+                    f'ICON download failed attempt {attempt}/{max_attempts} for {url} '
+                    f'after {elapsed:.1f}s: {exc}',
+                    flush=True,
+                )
             if attempt >= max_attempts:
                 break
             time.sleep(min(2 ** attempt, 20))
-    raise RuntimeError(f'Failed to download ICON field {filename} after {max_attempts} attempts') from last_error
+    raise RuntimeError(f'Failed to download ICON field {param} from {url} after {max_attempts} attempts') from last_error
 
 
-def _load_icon_field(icon_run, folder, filename):
-    raw_grib = _download_icon_grib2(icon_run, folder, filename)
+def _load_icon_field(icon_run, param, *, forecast_hour=0, level_type=None, level=None):
+    raw_grib = _download_icon_grib2(
+        icon_run,
+        param,
+        forecast_hour=forecast_hour,
+        level_type=level_type,
+        level=level,
+    )
     with tempfile.NamedTemporaryFile(suffix='.grib2', delete=False) as temp_grib:
         temp_grib.write(raw_grib)
         temp_path = temp_grib.name
@@ -2685,13 +2815,9 @@ def _load_icon_field(icon_run, folder, filename):
 
 
 def _load_icon_static_remap(icon_run):
-    clat_file = f"icon_global_icosahedral_time-invariant_{icon_run['run_stamp']}_CLAT.grib2.bz2"
-    clon_file = f"icon_global_icosahedral_time-invariant_{icon_run['run_stamp']}_CLON.grib2.bz2"
-    hsurf_file = f"icon_global_icosahedral_time-invariant_{icon_run['run_stamp']}_HSURF.grib2.bz2"
-
-    clat_da, _ = _load_icon_field(icon_run, 'clat', clat_file)
-    clon_da, _ = _load_icon_field(icon_run, 'clon', clon_file)
-    hsurf_da, _ = _load_icon_field(icon_run, 'hsurf', hsurf_file)
+    clat_da, _ = _load_icon_field(icon_run, 'CLAT', forecast_hour=0)
+    clon_da, _ = _load_icon_field(icon_run, 'CLON', forecast_hour=0)
+    hsurf_da, _ = _load_icon_field(icon_run, 'HSURF', forecast_hour=0)
 
     clat = clat_da.values
     clon = clon_da.values
@@ -2908,91 +3034,61 @@ def get_icon_data(
 
     cfg = ICON_FIELD_SETS[field_set]
     levels = _icon_field_level_lists(cfg)
-    run_stamp = icon_run['run_stamp']
-    fh = f'{forecast_hour:03d}'
 
+    # Each task: (result_key, param, forecast_hour, level_type|None, level|None)
     fetch_tasks = [
-        ('pmsl', 'pmsl', f'icon_global_icosahedral_single-level_{run_stamp}_{fh}_PMSL.grib2.bz2'),
-        ('u_10m', 'u_10m', f'icon_global_icosahedral_single-level_{run_stamp}_{fh}_U_10M.grib2.bz2'),
-        ('v_10m', 'v_10m', f'icon_global_icosahedral_single-level_{run_stamp}_{fh}_V_10M.grib2.bz2'),
-        ('t_2m', 't_2m', f'icon_global_icosahedral_single-level_{run_stamp}_{fh}_T_2M.grib2.bz2'),
-        ('td_2m', 'td_2m', f'icon_global_icosahedral_single-level_{run_stamp}_{fh}_TD_2M.grib2.bz2'),
-        ('tot_prec', 'tot_prec', f'icon_global_icosahedral_single-level_{run_stamp}_{fh}_TOT_PREC.grib2.bz2'),
+        ('pmsl', 'PMSL', forecast_hour, None, None),
+        ('u_10m', 'U_10M', forecast_hour, None, None),
+        ('v_10m', 'V_10M', forecast_hour, None, None),
+        ('t_2m', 'T_2M', forecast_hour, None, None),
+        ('td_2m', 'TD_2M', forecast_hour, None, None),
+        ('tot_prec', 'TOT_PREC', forecast_hour, None, None),
     ]
     if cfg['need_ps']:
-        fetch_tasks.append(
-            ('ps', 'ps', f'icon_global_icosahedral_single-level_{run_stamp}_{fh}_PS.grib2.bz2')
-        )
+        fetch_tasks.append(('ps', 'PS', forecast_hour, None, None))
     if cfg['need_cape']:
-        fetch_tasks.append(
-            ('cape_ml', 'cape_ml', f'icon_global_icosahedral_single-level_{run_stamp}_{fh}_CAPE_ML.grib2.bz2')
-        )
+        fetch_tasks.append(('cape_ml', 'CAPE_ML', forecast_hour, None, None))
     if cfg['need_rain_con']:
-        fetch_tasks.append(
-            ('rain_con', 'rain_con', f'icon_global_icosahedral_single-level_{run_stamp}_{fh}_RAIN_CON.grib2.bz2')
-        )
+        fetch_tasks.append(('rain_con', 'RAIN_CON', forecast_hour, None, None))
 
     for level_hpa in levels['fi_levels']:
-        fetch_tasks.append((
-            f'fi_{level_hpa}', 'fi',
-            f'icon_global_icosahedral_pressure-level_{run_stamp}_{fh}_{level_hpa}_FI.grib2.bz2',
-        ))
+        fetch_tasks.append((f'fi_{level_hpa}', 'FI', forecast_hour, 100, level_hpa))
     for level_hpa in levels['rh_levels']:
-        fetch_tasks.append((
-            f'rh_{level_hpa}', 'relhum',
-            f'icon_global_icosahedral_pressure-level_{run_stamp}_{fh}_{level_hpa}_RELHUM.grib2.bz2',
-        ))
+        fetch_tasks.append((f'rh_{level_hpa}', 'RELHUM', forecast_hour, 100, level_hpa))
     for level_hpa in levels['t_levels']:
-        fetch_tasks.append((
-            f't_{level_hpa}', 't',
-            f'icon_global_icosahedral_pressure-level_{run_stamp}_{fh}_{level_hpa}_T.grib2.bz2',
-        ))
+        fetch_tasks.append((f't_{level_hpa}', 'T', forecast_hour, 100, level_hpa))
     for level_hpa in levels['uv_levels']:
-        fetch_tasks.append((
-            f'u_{level_hpa}', 'u',
-            f'icon_global_icosahedral_pressure-level_{run_stamp}_{fh}_{level_hpa}_U.grib2.bz2',
-        ))
-        fetch_tasks.append((
-            f'v_{level_hpa}', 'v',
-            f'icon_global_icosahedral_pressure-level_{run_stamp}_{fh}_{level_hpa}_V.grib2.bz2',
-        ))
+        fetch_tasks.append((f'u_{level_hpa}', 'U', forecast_hour, 100, level_hpa))
+        fetch_tasks.append((f'v_{level_hpa}', 'V', forecast_hour, 100, level_hpa))
 
     if cfg['need_mtw_w']:
         for level in ICON_MTW_MODEL_LEVELS:
-            fetch_tasks.append((
-                f'w_{level}', 'w',
-                f'icon_global_icosahedral_model-level_{run_stamp}_{fh}_{level}_W.grib2.bz2',
-            ))
+            fetch_tasks.append((f'w_{level}', 'W', forecast_hour, 150, level))
 
     if cfg['need_flash_w']:
         flash_level = ICON_FLASH_W_MODEL_LEVEL
-        fetch_tasks.append((
-            f'w_flash_{flash_level}', 'w',
-            f'icon_global_icosahedral_model-level_{run_stamp}_{fh}_{flash_level}_W.grib2.bz2',
-        ))
+        fetch_tasks.append((f'w_flash_{flash_level}', 'W', forecast_hour, 150, flash_level))
 
     need_prev_tp = forecast_hour > 0 and prev_tp_values is None
     if need_prev_tp:
-        prev_fh = f'{forecast_hour - 1:03d}'
-        fetch_tasks.append((
-            'tot_prec_prev', 'tot_prec',
-            f'icon_global_icosahedral_single-level_{run_stamp}_{prev_fh}_TOT_PREC.grib2.bz2',
-        ))
+        fetch_tasks.append(('tot_prec_prev', 'TOT_PREC', forecast_hour - 1, None, None))
 
     need_prev_rain = cfg['need_rain_con'] and forecast_hour > 0 and prev_rain_con_values is None
     if need_prev_rain:
-        prev_fh = f'{forecast_hour - 1:03d}'
-        fetch_tasks.append((
-            'rain_con_prev', 'rain_con',
-            f'icon_global_icosahedral_single-level_{run_stamp}_{prev_fh}_RAIN_CON.grib2.bz2',
-        ))
+        fetch_tasks.append(('rain_con_prev', 'RAIN_CON', forecast_hour - 1, None, None))
 
     def _fetch(task):
-        key, folder, filename = task
-        da, _ = _load_icon_field(icon_run, folder, filename)
+        key, param, task_hour, level_type, level = task
+        da, _ = _load_icon_field(
+            icon_run,
+            param,
+            forecast_hour=task_hour,
+            level_type=level_type,
+            level=level,
+        )
         return key, da
 
-    with ThreadPoolExecutor(max_workers=min(len(fetch_tasks), 8)) as pool:
+    with ThreadPoolExecutor(max_workers=min(len(fetch_tasks), ICON_DOWNLOAD_WORKERS)) as pool:
         fetched = dict(pool.map(_fetch, fetch_tasks))
 
     tp_da = fetched['tot_prec']
@@ -5107,7 +5203,13 @@ def generate_icon_turb_frames(forecast_hours, **kwargs):
     )
 
 
-def generate_all_layers_atomically(forecast_hours, model='both', domain_ids=None):
+def generate_all_layers_atomically(
+    forecast_hours,
+    model='both',
+    domain_ids=None,
+    icon_run_stamp=None,
+    write_manifest=True,
+):
     script_dir = os.path.dirname(os.path.abspath(__file__))
     staged_targets = []
     domain_ids = normalize_domain_ids(domain_ids)
@@ -5122,8 +5224,11 @@ def generate_all_layers_atomically(forecast_hours, model='both', domain_ids=None
     icon_run = None
     icon_remap_state = None
     if model in ('icon', 'both'):
-        preferred_time = gfs_init_time if model == 'both' else None
-        icon_run = get_latest_icon_run(target_time=preferred_time)
+        if icon_run_stamp:
+            icon_run = get_icon_run_for_stamp(icon_run_stamp)
+        else:
+            preferred_time = gfs_init_time if model == 'both' else None
+            icon_run = get_latest_icon_run(target_time=preferred_time)
         evict_stale_icon_cache(icon_run['run_stamp'])
         icon_remap_state = _load_icon_static_remap(icon_run)
         print(f"Locked ICON run for atomic publish: {icon_run['init_time'].strftime('%Y-%m-%d %H%MZ')}")
@@ -5242,7 +5347,8 @@ def generate_all_layers_atomically(forecast_hours, model='both', domain_ids=None
         if os.path.isdir(policy_stage_dir):
             for entry in os.listdir(policy_stage_dir):
                 shutil.copy2(os.path.join(policy_stage_dir, entry), os.path.join(live_policy_dir, entry))
-        write_frame_manifest(script_dir)
+        if write_manifest:
+            write_frame_manifest(script_dir)
         print(f'Atomic publish complete. Updated {len(staged_targets)} directories under {script_dir}/images')
 
 

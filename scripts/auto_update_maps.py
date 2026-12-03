@@ -18,13 +18,16 @@ if str(REPO_ROOT) not in sys.path:
 os.chdir(REPO_ROOT)
 
 from generate_maps import (  # noqa: E402
+    build_icon_opendata_url,
     data_lat_max,
     data_lat_min,
     data_lon_max,
     data_lon_min,
     generate_all_layers_atomically,
+    get_icon_run_for_stamp,
     get_latest_gfs_dataset,
     get_latest_icon_run,
+    write_frame_manifest,
 )
 
 GFS_FILTER_URL = 'https://nomads.ncep.noaa.gov/cgi-bin/filter_gfs_0p25.pl'
@@ -99,7 +102,10 @@ def gfs_hour_is_ready(init_time, forecast_hour: int) -> bool:
 
 def icon_url_is_ready(url: str) -> bool:
     try:
-        response = requests.get(url, stream=True, timeout=120)
+        response = requests.head(url, timeout=120, allow_redirects=True)
+        if response.status_code == 405:
+            response.close()
+            response = requests.get(url, stream=True, timeout=120)
         try:
             response.raise_for_status()
             return True
@@ -110,39 +116,37 @@ def icon_url_is_ready(url: str) -> bool:
         return False
 
 
-def build_icon_bg_urls(icon_run: dict[str, str], forecast_hour: int, previous_hour: int | None = None) -> list[str]:
-    base_url = icon_run['base_url']
-    cycle = icon_run['cycle']
-    run_stamp = icon_run['run_stamp']
-    fh = f'{forecast_hour:03d}'
-
+def build_icon_bg_urls(icon_run: dict, forecast_hour: int, previous_hour: int | None = None) -> list[str]:
     urls = [
-        f'{base_url}/{cycle}/pmsl/icon_global_icosahedral_single-level_{run_stamp}_{fh}_PMSL.grib2.bz2',
-        f'{base_url}/{cycle}/u_10m/icon_global_icosahedral_single-level_{run_stamp}_{fh}_U_10M.grib2.bz2',
-        f'{base_url}/{cycle}/v_10m/icon_global_icosahedral_single-level_{run_stamp}_{fh}_V_10M.grib2.bz2',
-        f'{base_url}/{cycle}/t_2m/icon_global_icosahedral_single-level_{run_stamp}_{fh}_T_2M.grib2.bz2',
-        f'{base_url}/{cycle}/td_2m/icon_global_icosahedral_single-level_{run_stamp}_{fh}_TD_2M.grib2.bz2',
-        f'{base_url}/{cycle}/tot_prec/icon_global_icosahedral_single-level_{run_stamp}_{fh}_TOT_PREC.grib2.bz2',
+        build_icon_opendata_url(icon_run, 'PMSL', forecast_hour=forecast_hour),
+        build_icon_opendata_url(icon_run, 'U_10M', forecast_hour=forecast_hour),
+        build_icon_opendata_url(icon_run, 'V_10M', forecast_hour=forecast_hour),
+        build_icon_opendata_url(icon_run, 'T_2M', forecast_hour=forecast_hour),
+        build_icon_opendata_url(icon_run, 'TD_2M', forecast_hour=forecast_hour),
+        build_icon_opendata_url(icon_run, 'TOT_PREC', forecast_hour=forecast_hour),
     ]
 
     for level_hpa in ICON_BG_PRESSURE_LEVELS_HPA:
         urls.append(
-            f'{base_url}/{cycle}/fi/icon_global_icosahedral_pressure-level_{run_stamp}_{fh}_{level_hpa}_FI.grib2.bz2'
+            build_icon_opendata_url(
+                icon_run, 'FI', forecast_hour=forecast_hour, level_type=100, level=level_hpa
+            )
         )
         urls.append(
-            f'{base_url}/{cycle}/relhum/icon_global_icosahedral_pressure-level_{run_stamp}_{fh}_{level_hpa}_RELHUM.grib2.bz2'
+            build_icon_opendata_url(
+                icon_run, 'RELHUM', forecast_hour=forecast_hour, level_type=100, level=level_hpa
+            )
         )
 
     if previous_hour is not None and previous_hour >= 0:
-        prev_fh = f'{previous_hour:03d}'
         urls.append(
-            f'{base_url}/{cycle}/tot_prec/icon_global_icosahedral_single-level_{run_stamp}_{prev_fh}_TOT_PREC.grib2.bz2'
+            build_icon_opendata_url(icon_run, 'TOT_PREC', forecast_hour=previous_hour)
         )
 
     return urls
 
 
-def icon_hour_is_ready(icon_run: dict[str, str], forecast_hour: int, previous_hour: int | None = None) -> bool:
+def icon_hour_is_ready(icon_run: dict, forecast_hour: int, previous_hour: int | None = None) -> bool:
     return all(icon_url_is_ready(url) for url in build_icon_bg_urls(icon_run, forecast_hour, previous_hour))
 
 
@@ -155,7 +159,12 @@ def write_github_output(path: str | None, values: dict[str, str]) -> None:
             output_file.write(f'{key}={value}\n')
 
 
-def latest_runs_are_ready(start_hour: int, end_hour: int, model: str) -> tuple[bool, dict[str, str | None]]:
+def latest_runs_are_ready(
+    start_hour: int,
+    end_hour: int,
+    model: str,
+    icon_run_stamp: str | None = None,
+) -> tuple[bool, dict[str, str | None]]:
     published = read_published_run_stamps()
     status: dict[str, str | None] = {
         'published_gfs': published['gfs'],
@@ -187,7 +196,10 @@ def latest_runs_are_ready(start_hour: int, end_hour: int, model: str) -> tuple[b
 
     if model in ('icon', 'both'):
         try:
-            icon_run = get_latest_icon_run(target_time=gfs_init_time if model == 'both' else None)
+            if icon_run_stamp:
+                icon_run = get_icon_run_for_stamp(icon_run_stamp)
+            else:
+                icon_run = get_latest_icon_run(target_time=gfs_init_time if model == 'both' else None)
         except (requests.RequestException, RuntimeError, ValueError, OSError, KeyError) as exc:
             print(f'Unable to determine latest ICON run: {exc}')
             return False, status
@@ -211,10 +223,39 @@ def main() -> int:
     parser.add_argument('--end-hour', type=int, default=48)
     parser.add_argument('--check-only', action='store_true', help='Only report readiness; do not generate maps.')
     parser.add_argument('--force', action='store_true', help='Generate even if the latest ready run already appears to be published.')
+    parser.add_argument(
+        '--icon-run-stamp',
+        help='Optional ICON run lock as YYYYMMDD_HH or YYYYMMDDHH (for parallel CI jobs).',
+    )
+    parser.add_argument(
+        '--write-manifest',
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help='Write images/manifest.json after publish (disable when assembling later).',
+    )
+    parser.add_argument(
+        '--assemble-manifest-only',
+        action='store_true',
+        help='Only rewrite images/manifest.json from published frames, then exit.',
+    )
     parser.add_argument('--github-output', help='Optional GitHub Actions output file path.')
     args = parser.parse_args()
 
-    ready, status = latest_runs_are_ready(args.start_hour, args.end_hour, args.model)
+    if args.assemble_manifest_only:
+        manifest_path = write_frame_manifest()
+        print(f'Assembled manifest at {manifest_path}')
+        write_github_output(args.github_output, {
+            'should_deploy': 'true',
+            'reason': 'manifest_assembled',
+        })
+        return 0
+
+    ready, status = latest_runs_are_ready(
+        args.start_hour,
+        args.end_hour,
+        args.model,
+        icon_run_stamp=args.icon_run_stamp,
+    )
 
     github_output = {
         'published_gfs': status['published_gfs'] or '',
@@ -256,8 +297,8 @@ def main() -> int:
         print('A newer fully available run is ready for publishing.')
         write_github_output(args.github_output, {
             **github_output,
-            'should_deploy': 'false',
-            'reason': 'ready_but_check_only',
+            'should_deploy': 'true',
+            'reason': 'ready_for_generate',
         })
         return 0
 
@@ -265,6 +306,8 @@ def main() -> int:
     generate_all_layers_atomically(
         list(range(args.start_hour, args.end_hour + 1)),
         model=args.model,
+        icon_run_stamp=args.icon_run_stamp,
+        write_manifest=args.write_manifest,
     )
     print('Automatic update finished successfully.')
     write_github_output(args.github_output, {
