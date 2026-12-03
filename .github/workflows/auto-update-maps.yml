@@ -51,10 +51,10 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.12'
           cache: pip
@@ -101,10 +101,10 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.12'
           cache: pip
@@ -127,7 +127,7 @@ jobs:
             --no-write-manifest
 
       - name: Upload GFS maps
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: maps-gfs
           path: images/
@@ -142,10 +142,10 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.12'
           cache: pip
@@ -159,7 +159,7 @@ jobs:
           pip install -r requirements.txt
 
       - name: Restore ICON download cache
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: .icon_cache
           key: icon-opendata-v1-${{ needs.check-ready.outputs.latest_icon }}
@@ -175,7 +175,7 @@ jobs:
             --icon-run-stamp "${{ needs.check-ready.outputs.latest_icon }}"
 
       - name: Upload ICON maps
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: maps-icon
           path: images/
@@ -197,10 +197,10 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.12'
           cache: pip
@@ -214,13 +214,13 @@ jobs:
           pip install -r requirements.txt
 
       - name: Download GFS maps
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: maps-gfs
           path: _maps_gfs
 
       - name: Download ICON maps
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: maps-icon
           path: _maps_icon
@@ -241,7 +241,7 @@ jobs:
         run: echo "should_deploy=true" >> "$GITHUB_OUTPUT"
 
       - name: Upload merged maps
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: maps-images
           path: images/
